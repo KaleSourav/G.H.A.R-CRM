@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { supabase } from '../lib/supabaseClient';
 
-const API_BASE = 'https://g-h-a-r-crm.onrender.com/api';
+export const API_BASE = 'https://g-h-a-r-crm.onrender.com/api';
 
 // ── Global Real-Time Mutation Event Bus ────────────────────────────────────
 const mutationListeners = new Set();

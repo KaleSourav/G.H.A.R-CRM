@@ -2,14 +2,18 @@ import React, { useEffect, useRef } from 'react';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
-import { View, ActivityIndicator, Linking } from 'react-native';
+import { View, ActivityIndicator, Linking, AppState } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Notifications from 'expo-notifications';
 
 import { AuthProvider, useAuth } from './src/context/AuthContext';
 import { ThemeProvider, useTheme } from './src/context/ThemeContext';
-import { initNotificationService, scheduleSnoozeAlarm } from './src/services/notificationService';
-import { leadsAPI, tasksAPI } from './src/services/api';
+import {
+  initNotificationService,
+  scheduleSnoozeAlarm,
+  consumeNativePendingActions,
+} from './src/services/notificationService';
+import { leadsAPI, tasksAPI, notifyDataMutation } from './src/services/api';
 
 // Screens
 import LoginScreen from './src/screens/LoginScreen';
@@ -165,8 +169,8 @@ export default function App() {
     // 1. Initialize Android Alarm Channel and permissions
     initNotificationService();
 
-    // 2. Global notification response listener (Taps on Lock Screen, Status Bar, or Action Buttons)
-    const sub = Notifications.addNotificationResponseReceivedListener(response => {
+    const handleNotificationResponse = (response) => {
+      if (!response) return;
       const data = response?.notification?.request?.content?.data || {};
       const actionId = response?.actionIdentifier;
 
@@ -197,9 +201,35 @@ export default function App() {
       } else if (data.taskId && navigationRef.current) {
         navigationRef.current.navigate('Tasks');
       }
+    };
+
+    // Handle notification tap if app was cold-launched from killed state
+    Notifications.getLastNotificationResponseAsync?.()
+      .then(lastResp => {
+        if (lastResp) {
+          setTimeout(() => handleNotificationResponse(lastResp), 400);
+        }
+      })
+      .catch(() => {});
+
+    // 2. Global notification response listener (Taps on Lock Screen, Status Bar, or Action Buttons)
+    const sub = Notifications.addNotificationResponseReceivedListener(handleNotificationResponse);
+
+    // 3. Reconcile any native lock-screen alarm actions when app returns from background
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        consumeNativePendingActions(leadsAPI, tasksAPI).then((actions) => {
+          if (actions && actions.length > 0) {
+            notifyDataMutation({ source: 'native_alarm', timestamp: Date.now() });
+          }
+        }).catch(() => {});
+      }
     });
 
-    return () => sub.remove();
+    return () => {
+      sub.remove();
+      appStateSub.remove();
+    };
   }, []);
 
   return (

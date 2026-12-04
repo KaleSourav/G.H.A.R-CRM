@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View, Text, ScrollView, StyleSheet, TouchableOpacity,
   ActivityIndicator, RefreshControl, Alert, TextInput,
-  Linking, KeyboardAvoidingView, Platform, Modal,
+  Linking, KeyboardAvoidingView, Platform, Modal, AppState,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
@@ -11,6 +11,11 @@ import {
   scheduleFollowUpAlarm,
   scheduleSnoozeAlarm,
   cancelFollowUpAlarm,
+  stopRingingAlarm,
+  initNotificationService,
+  getAlarmHealthStatus,
+  openExactAlarmSettings,
+  requestIgnoreBatteryOptimizations,
 } from '../services/notificationService';
 import {
   formatPhone, formatCurrency, formatRelative, formatDateTime,
@@ -39,6 +44,16 @@ function getRemarkCount(activities = []) {
 // Helper: compute WhatsApp count from activities
 function getWACount(activities = []) {
   return activities.filter(a => a.type === 'whatsapp').length;
+}
+
+// Helper: format local calendar date as YYYY-MM-DD (avoids UTC midnight drift)
+function getLocalYMD(daysOffset = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + daysOffset);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 // Helper: parse custom manual date and time
@@ -140,11 +155,7 @@ export default function LeadDetailScreen({ route, navigation }) {
   // Enhanced Follow-up Reminder & Snooze state
   const [showReminderModal, setShowReminderModal] = useState(false);
   const [reminderPreset, setReminderPreset] = useState('5m');
-  const [reminderManualDate, setReminderManualDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().slice(0, 10);
-  });
+  const [reminderManualDate, setReminderManualDate] = useState(() => getLocalYMD(1));
   const [reminderManualTime, setReminderManualTime] = useState('11:00 AM');
   const [repeatSnooze5Min, setRepeatSnooze5Min] = useState(false);
   const [isRepeating, setIsRepeating] = useState(false);
@@ -152,6 +163,10 @@ export default function LeadDetailScreen({ route, navigation }) {
   const [snoozeActive, setSnoozeActive] = useState(false);
   const [snoozeCountdown, setSnoozeCountdown] = useState(0);
   const snoozeTimerRef = useRef(null);
+  const reminderTargetMsRef = useRef(0);
+  const isRepeatingRef = useRef(false);
+  const lastAlertedTargetMsRef = useRef(0);
+  const lastScheduledAlarmSigRef = useRef('');
 
   const loadLead = useCallback(async () => {
     try {
@@ -217,87 +232,126 @@ export default function LeadDetailScreen({ route, navigation }) {
     if (url) Linking.openURL(url);
   };
 
-  // ── Enhanced Snooze & Follow-up Reminder (Fully Persisted to Database) ──
-  const activateTimer = (targetSecs, repeatEnabled, label) => {
-    if (snoozeTimerRef.current) clearInterval(snoozeTimerRef.current);
+  // ── Enhanced Wall-Clock Snooze & Follow-up Reminder ─────────────────────
+  // Never decrements by "prev - 1": always computes real elapsed wall-clock
+  // time (targetMs - Date.now()), so minimizing/backgrounding NEVER pauses timer.
+  const triggerDueAlertOnce = useCallback((targetMs, repeating) => {
+    if (!targetMs || lastAlertedTargetMsRef.current === targetMs) return;
+    lastAlertedTargetMsRef.current = targetMs;
 
+    if (repeating) {
+      Alert.alert(
+        '🚨 Follow-Up Alarm Due!',
+        `Time to contact ${lead?.name || 'prospect'}!\n(Continuous 5-minute alarm snooze is active)`,
+        [
+          { text: 'Call Now', onPress: () => handleDirectCall(lead?.phone?.replace(/\D/g, '').slice(-10)) },
+          { text: 'WhatsApp', onPress: handleDirectWhatsApp },
+          { text: 'Snooze 5M', onPress: () => handleSnoozeMinutes(5) },
+          { text: 'Clear', onPress: handleClearReminder, style: 'destructive' },
+        ]
+      );
+    } else {
+      Alert.alert(
+        '🚨 Follow-Up Alarm Due!',
+        `Scheduled follow-up with ${lead?.name || 'client'} is due right now!`,
+        [
+          { text: 'Call Now', onPress: () => handleDirectCall(lead?.phone?.replace(/\D/g, '').slice(-10)) },
+          { text: 'WhatsApp', onPress: handleDirectWhatsApp },
+          { text: 'Snooze 5M', onPress: () => handleSnoozeMinutes(5) },
+          { text: 'Dismiss', onPress: handleClearReminder, style: 'cancel' },
+        ]
+      );
+    }
+  }, [lead?.name, lead?.phone]);
+
+  const startWallClockCountdown = useCallback((targetMs, repeatEnabled, label) => {
+    if (snoozeTimerRef.current) {
+      clearInterval(snoozeTimerRef.current);
+      snoozeTimerRef.current = null;
+    }
+
+    reminderTargetMsRef.current = targetMs;
+    isRepeatingRef.current = Boolean(repeatEnabled);
+
+    const initialRemaining = Math.max(0, Math.round((targetMs - Date.now()) / 1000));
     setSnoozeActive(true);
-    setSnoozeCountdown(targetSecs);
-    setIsRepeating(repeatEnabled);
-    setReminderLabel(label || 'Follow-up Reminder');
-    setShowReminderModal(false);
+    setSnoozeCountdown(initialRemaining);
+    setIsRepeating(Boolean(repeatEnabled));
+    setReminderLabel(label || (initialRemaining > 0 ? 'Follow-up Scheduled' : 'Follow-up Overdue!'));
+
+    if (initialRemaining <= 0) {
+      return;
+    }
 
     snoozeTimerRef.current = setInterval(() => {
-      setSnoozeCountdown(prev => {
-        if (prev <= 1) {
-          if (repeatEnabled) {
-            // Re-arm 5 minute snooze loop
-            Alert.alert(
-              '⏰ Follow-Up Reminder',
-              `Reminder for ${lead?.name || 'prospect'}!\n(5-Minute continuous snooze is active)`,
-              [
-                { text: 'Call Now', onPress: () => { handleDirectCall(lead?.phone?.replace(/\D/g, '').slice(-10)); } },
-                { text: 'WhatsApp', onPress: handleDirectWhatsApp },
-                { text: 'Snooze 5M', onPress: () => handleSnoozeMinutes(5) },
-              ]
-            );
-            return 5 * 60; // reset to 5 mins
-          } else {
-            clearInterval(snoozeTimerRef.current);
-            snoozeTimerRef.current = null;
-            setSnoozeActive(true);
-            Alert.alert(
-              '⏰ Follow-Up Reminder Due',
-              `Time to contact ${lead?.name || 'client'}!`,
-              [
-                { text: 'Call Now', onPress: () => { handleDirectCall(lead?.phone?.replace(/\D/g, '').slice(-10)); } },
-                { text: 'WhatsApp', onPress: handleDirectWhatsApp },
-                { text: 'Snooze 5M', onPress: () => handleSnoozeMinutes(5) },
-                { text: 'Dismiss', onPress: handleClearReminder, style: 'cancel' },
-              ]
-            );
-            return 0;
-          }
+      const target = reminderTargetMsRef.current;
+      if (!target) return;
+
+      const remaining = Math.max(0, Math.round((target - Date.now()) / 1000));
+      setSnoozeCountdown(remaining);
+
+      if (remaining <= 0) {
+        if (snoozeTimerRef.current) {
+          clearInterval(snoozeTimerRef.current);
+          snoozeTimerRef.current = null;
         }
-        return prev - 1;
-      });
+        setReminderLabel('Follow-up Overdue!');
+        triggerDueAlertOnce(target, isRepeatingRef.current);
+      }
     }, 1000);
+  }, [triggerDueAlertOnce]);
+
+  const activateTimer = (targetSecs, repeatEnabled, label, explicitTargetMs = null) => {
+    const targetMs = explicitTargetMs || (Date.now() + targetSecs * 1000);
+    setShowReminderModal(false);
+    startWallClockCountdown(targetMs, repeatEnabled, label);
   };
 
   // Sync reminder banner countdown whenever lead.next_followup_at loads from database
   useEffect(() => {
     if (lead?.next_followup_at) {
       const targetTime = new Date(lead.next_followup_at).getTime();
+      if (isNaN(targetTime)) return;
       const now = Date.now();
       const diffSecs = Math.round((targetTime - now) / 1000);
-      setSnoozeActive(true);
+
+      // Check whether this lead has a continuous 5-min repeat follow-up task
+      const hasRepeatTask = Boolean(
+        Array.isArray(lead.tasks) &&
+        lead.tasks.some(t =>
+          t.status !== 'completed' &&
+          t.description &&
+          (t.description.includes('[SNOOZE_REPEAT_5M]') || t.description.includes('[SNOOZE_5M]'))
+        )
+      );
+
       if (diffSecs > 0) {
-        setSnoozeCountdown(diffSecs);
-        setReminderLabel('Follow-up Scheduled');
-        scheduleFollowUpAlarm({
-          id: leadId,
-          leadId,
-          leadName: lead.name,
-          phone: lead.phone,
-          title: lead.name,
-          date: lead.next_followup_at,
-        }).catch(() => {});
-        if (!snoozeTimerRef.current) {
-          snoozeTimerRef.current = setInterval(() => {
-            setSnoozeCountdown(prev => {
-              if (prev <= 1) {
-                if (snoozeTimerRef.current) {
-                  clearInterval(snoozeTimerRef.current);
-                  snoozeTimerRef.current = null;
-                }
-                return 0;
-              }
-              return prev - 1;
-            });
-          }, 1000);
+        startWallClockCountdown(targetTime, hasRepeatTask, 'Follow-up Scheduled');
+
+        // Schedule native alarm once per (leadId + targetTime + repeat) signature
+        const sig = `${leadId}_${targetTime}_${hasRepeatTask ? 5 : 0}`;
+        if (lastScheduledAlarmSigRef.current !== sig) {
+          lastScheduledAlarmSigRef.current = sig;
+          scheduleFollowUpAlarm({
+            id: leadId,
+            leadId,
+            leadName: lead.name,
+            phone: lead.phone,
+            title: lead.name,
+            date: lead.next_followup_at,
+            repeatMinutes: hasRepeatTask ? 5 : 0,
+          }).catch(() => {});
         }
       } else {
+        if (snoozeTimerRef.current) {
+          clearInterval(snoozeTimerRef.current);
+          snoozeTimerRef.current = null;
+        }
+        reminderTargetMsRef.current = targetTime;
+        isRepeatingRef.current = hasRepeatTask;
+        setSnoozeActive(true);
         setSnoozeCountdown(0);
+        setIsRepeating(hasRepeatTask);
         setReminderLabel('Follow-up Overdue!');
       }
     } else {
@@ -305,15 +359,42 @@ export default function LeadDetailScreen({ route, navigation }) {
         clearInterval(snoozeTimerRef.current);
         snoozeTimerRef.current = null;
       }
+      reminderTargetMsRef.current = 0;
+      lastScheduledAlarmSigRef.current = '';
       setSnoozeActive(false);
       setSnoozeCountdown(0);
+      setIsRepeating(false);
     }
-  }, [lead?.next_followup_at]);
+  }, [lead?.next_followup_at, lead?.tasks, leadId, lead?.name, lead?.phone, startWallClockCountdown]);
+
+  // Immediately re-sync countdown with wall-clock and reload lead when app resumes from background
+  useEffect(() => {
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        const target = reminderTargetMsRef.current;
+        if (target > 0) {
+          const remaining = Math.max(0, Math.round((target - Date.now()) / 1000));
+          setSnoozeCountdown(remaining);
+          if (remaining <= 0) {
+            if (snoozeTimerRef.current) {
+              clearInterval(snoozeTimerRef.current);
+              snoozeTimerRef.current = null;
+            }
+            setReminderLabel('Follow-up Overdue!');
+            triggerDueAlertOnce(target, isRepeatingRef.current);
+          }
+        }
+        loadLead();
+      }
+    });
+    return () => appSub.remove();
+  }, [loadLead, triggerDueAlertOnce]);
 
   const handleSnoozeMinutes = async (minutes) => {
     try {
       const mins = Math.max(1, Number(minutes) || 5);
       const newTime = new Date(Date.now() + mins * 60 * 1000);
+      await stopRingingAlarm();
       await leadsAPI.snooze(leadId, { minutes: mins });
       await scheduleSnoozeAlarm({
         leadId,
@@ -321,9 +402,11 @@ export default function LeadDetailScreen({ route, navigation }) {
         phone: lead?.phone,
         minutes: mins,
       });
+      lastScheduledAlarmSigRef.current = `${leadId}_${newTime.getTime()}_5`;
+      startWallClockCountdown(newTime.getTime(), true, `Snoozed (${mins}m)`);
       Alert.alert(
         'Follow-Up Snoozed',
-        `Snoozed by ${mins} minutes until ${newTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (Alarm re-armed)`
+        `Alarm snoozed by ${mins} minutes until ${newTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
       );
       loadLead();
     } catch (err) {
@@ -337,10 +420,20 @@ export default function LeadDetailScreen({ route, navigation }) {
         clearInterval(snoozeTimerRef.current);
         snoozeTimerRef.current = null;
       }
+      reminderTargetMsRef.current = 0;
+      lastScheduledAlarmSigRef.current = '';
       setSnoozeActive(false);
       setSnoozeCountdown(0);
       setIsRepeating(false);
+      await stopRingingAlarm();
       await cancelFollowUpAlarm(leadId);
+      if (Array.isArray(lead?.tasks)) {
+        for (const t of lead.tasks) {
+          if (t?.id && t.type === 'follow_up') {
+            await cancelFollowUpAlarm(t.id);
+          }
+        }
+      }
       await leadsAPI.update(leadId, { next_followup_at: null });
       Alert.alert('Reminder Cleared', 'Follow-up alert and alarm have been cleared.');
       loadLead();
@@ -396,9 +489,12 @@ export default function LeadDetailScreen({ route, navigation }) {
     }
 
     const isoDate = targetDate.toISOString();
+    const targetMs = targetDate.getTime();
     setShowReminderModal(false);
 
     try {
+      lastAlertedTargetMsRef.current = 0;
+
       // 1. Persist directly to Supabase leads table
       await leadsAPI.update(leadId, { next_followup_at: isoDate });
 
@@ -422,7 +518,9 @@ export default function LeadDetailScreen({ route, navigation }) {
         content: `Follow-up reminder set for ${formatDateTime(isoDate)}${repeatSnooze5Min ? ' (with continuous 5-min snooze)' : ''}`,
       });
 
-      // 4. Schedule system-level alarm (fires when app is closed / killed / screen locked)
+      // 4. Ensure permissions & schedule system-level hardware alarm
+      await initNotificationService();
+      lastScheduledAlarmSigRef.current = `${leadId}_${targetMs}_${repeatSnooze5Min ? 5 : 0}`;
       await scheduleFollowUpAlarm({
         id: leadId,
         leadId,
@@ -433,13 +531,31 @@ export default function LeadDetailScreen({ route, navigation }) {
         repeatMinutes: repeatSnooze5Min ? 5 : 0,
       });
 
-      // 5. Activate local timer for immediate visual countdown
-      activateTimer(secs, repeatSnooze5Min, label);
+      // 5. Activate wall-clock timer for accurate countdown
+      activateTimer(secs, repeatSnooze5Min, label, targetMs);
 
-      Alert.alert(
-        'Follow-Up Alarm Set!',
-        `Alarm scheduled for ${formatDateTime(isoDate)}.${repeatSnooze5Min ? ' (Continuous 5-minute snooze alarm enabled).' : ''}\n\nThis alarm will ring even if the app is closed or phone is locked.`
-      );
+      const health = await getAlarmHealthStatus().catch(() => null);
+      if (health?.nativeEngineAvailable && (!health.exactAlarmAllowed || !health.batteryOptimizationIgnored)) {
+        Alert.alert(
+          'Alarm Set — Enable Background Permission',
+          `Alarm scheduled for ${formatDateTime(isoDate)}.\n\nTo ensure your phone rings loudly even after closing the app or locking the screen, allow Background Battery & Exact Alarms once.`,
+          [
+            {
+              text: !health.exactAlarmAllowed ? 'Allow Exact Alarms' : 'Allow Unrestricted Battery',
+              onPress: () => {
+                if (!health.exactAlarmAllowed) openExactAlarmSettings();
+                else requestIgnoreBatteryOptimizations();
+              },
+            },
+            { text: 'OK' },
+          ]
+        );
+      } else {
+        Alert.alert(
+          'Follow-Up Alarm Set!',
+          `Alarm scheduled for ${formatDateTime(isoDate)}.${repeatSnooze5Min ? ' (Continuous 5-minute snooze alarm enabled).' : ''}\n\nThis alarm will ring even if the app is closed or phone is locked.`
+        );
+      }
 
       // 6. Reload lead to sync all tabs
       loadLead();
@@ -501,8 +617,10 @@ export default function LeadDetailScreen({ route, navigation }) {
       const projName = lead?.project?.name || lead?.project_name || 'Project Site';
       const visitSummary = `Site Visit Scheduled for ${finalDate} at ${finalTime} at ${projName}.${visitNotes ? ` Notes: ${visitNotes}` : ''}`;
 
-      // Update lead stage
-      await leadsAPI.update(leadId, { stage: 'Site Visit Scheduled' });
+      const visitIso = parseCustomDateTime(finalDate, finalTime).toISOString();
+
+      // Update lead stage & next_followup_at
+      await leadsAPI.update(leadId, { stage: 'Site Visit Scheduled', next_followup_at: visitIso });
 
       // Add activity log with date and time
       await leadsAPI.addActivity(leadId, {
@@ -511,12 +629,24 @@ export default function LeadDetailScreen({ route, navigation }) {
       });
 
       // Create linked task
-      await tasksAPI.create({
+      const visitTaskRes = await tasksAPI.create({
         title: `Site Visit: ${lead?.name || 'Client'} (${projName})`,
         type: 'site_visit',
         description: visitSummary,
-        due_date: parseCustomDateTime(finalDate, finalTime).toISOString(),
+        due_date: visitIso,
         lead_id: leadId,
+      }).catch(() => null);
+
+      await scheduleFollowUpAlarm({
+        id: visitTaskRes?.id || leadId,
+        taskId: visitTaskRes?.id || null,
+        leadId,
+        leadName: lead?.name || 'Client',
+        phone: lead?.phone,
+        title: `Site Visit: ${lead?.name || 'Client'}`,
+        body: visitSummary,
+        date: visitIso,
+        repeatMinutes: 5,
       }).catch(() => {});
 
       setShowSiteVisitModal(false);
@@ -646,6 +776,9 @@ export default function LeadDetailScreen({ route, navigation }) {
         status: nextDone ? 'completed' : 'pending',
         completed: nextDone,
       });
+      if (nextDone) {
+        cancelFollowUpAlarm(task.id).catch(() => {});
+      }
       loadLead();
     } catch {
       Alert.alert('Error', 'Failed to update task status');
@@ -1389,31 +1522,10 @@ export default function LeadDetailScreen({ route, navigation }) {
                 {/* Quick Date Fill Shortcuts */}
                 <View style={styles.manualQuickChipsRow}>
                   {[
-                    { label: 'Today', date: new Date().toISOString().slice(0, 10) },
-                    {
-                      label: 'Tomorrow',
-                      date: (() => {
-                        const d = new Date();
-                        d.setDate(d.getDate() + 1);
-                        return d.toISOString().slice(0, 10);
-                      })(),
-                    },
-                    {
-                      label: 'In 2 Days',
-                      date: (() => {
-                        const d = new Date();
-                        d.setDate(d.getDate() + 2);
-                        return d.toISOString().slice(0, 10);
-                      })(),
-                    },
-                    {
-                      label: 'Next Week',
-                      date: (() => {
-                        const d = new Date();
-                        d.setDate(d.getDate() + 7);
-                        return d.toISOString().slice(0, 10);
-                      })(),
-                    },
+                    { label: 'Today', date: getLocalYMD(0) },
+                    { label: 'Tomorrow', date: getLocalYMD(1) },
+                    { label: 'In 2 Days', date: getLocalYMD(2) },
+                    { label: 'Next Week', date: getLocalYMD(7) },
                   ].map(c => (
                     <TouchableOpacity
                       key={c.label}

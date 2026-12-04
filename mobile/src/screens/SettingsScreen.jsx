@@ -1,13 +1,22 @@
-import React from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   View, Text, ScrollView, StyleSheet, TouchableOpacity,
-  Alert, Switch,
+  Alert, Switch, AppState, Platform, Linking,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { getInitials } from '../utils/helpers';
 import { Ionicons } from '@expo/vector-icons';
 import AppHeader from '../components/AppHeader';
+import {
+  getAlarmHealthStatus,
+  initNotificationService,
+  openExactAlarmSettings,
+  openFullScreenIntentSettings,
+  requestIgnoreBatteryOptimizations,
+  triggerTestAlarmIn10s,
+} from '../services/notificationService';
 
 function SettingRow({ icon, label, subtitle, onPress, value, danger, color, rightElement, theme }) {
   const iconColor = danger ? theme.error : (color || theme.primary);
@@ -58,6 +67,46 @@ export default function SettingsScreen({ navigation }) {
   const { theme, isDark, toggleTheme } = useTheme();
   const styles = makeStyles(theme);
 
+  const [alarmHealth, setAlarmHealth] = useState({
+    nativeEngineAvailable: false,
+    notificationsEnabled: true,
+    exactAlarmAllowed: true,
+    fullScreenIntentAllowed: true,
+    batteryOptimizationIgnored: true,
+    scheduledCount: 0,
+  });
+
+  const refreshHealth = useCallback(() => {
+    getAlarmHealthStatus().then(setAlarmHealth).catch(() => {});
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshHealth();
+    }, [refreshHealth])
+  );
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refreshHealth();
+    });
+    return () => sub.remove();
+  }, [refreshHealth]);
+
+  const handleTestAlarm = async () => {
+    try {
+      await initNotificationService();
+      await triggerTestAlarmIn10s('Demo Client (Test)', '9876543210');
+      refreshHealth();
+      Alert.alert(
+        '🔔 Alarm Armed for 10 Seconds!',
+        'Test hardware alarm scheduled for 10 seconds from now.\n\nSwipe-close this app completely from recent apps and lock your phone screen now — the full alarm will wake your phone and ring!'
+      );
+    } catch (err) {
+      Alert.alert('Test Failed', err.message || 'Could not arm test alarm');
+    }
+  };
+
   const handleSignOut = () => {
     Alert.alert(
       'Sign Out',
@@ -102,6 +151,71 @@ export default function SettingsScreen({ navigation }) {
               <Text style={styles.rolePillText}>{roleLabel()}</Text>
             </View>
           </View>
+        </View>
+
+        {/* ── Alarm & Background Notification Engine ──────────────── */}
+        <Text style={styles.sectionLabel}>ALARM & BACKGROUND ALERTS</Text>
+        <View style={styles.card}>
+          <SettingRow
+            theme={theme}
+            icon="notifications-outline"
+            label="Notification Permission"
+            subtitle={alarmHealth.notificationsEnabled ? 'Allowed — status bar & lock screen active' : 'Tap to enable app notifications'}
+            value={alarmHealth.notificationsEnabled ? 'OK' : 'Allow'}
+            color={alarmHealth.notificationsEnabled ? theme.success : theme.error}
+            onPress={() => {
+              initNotificationService().then(refreshHealth);
+              if (!alarmHealth.notificationsEnabled) Linking.openSettings?.();
+            }}
+          />
+          {Platform.OS === 'android' && (
+            <>
+              <SettingRow
+                theme={theme}
+                icon="alarm-outline"
+                label="Exact Hardware Alarms"
+                subtitle={alarmHealth.exactAlarmAllowed
+                  ? `Active (${alarmHealth.scheduledCount} alarm${alarmHealth.scheduledCount === 1 ? '' : 's'} armed)`
+                  : 'Required so alarms ring on time when closed'}
+                value={alarmHealth.exactAlarmAllowed ? 'Active' : 'Enable'}
+                color={alarmHealth.exactAlarmAllowed ? theme.success : theme.warning}
+                onPress={() => openExactAlarmSettings()}
+              />
+              <SettingRow
+                theme={theme}
+                icon="battery-charging-outline"
+                label="Unrestricted Background Battery"
+                subtitle={alarmHealth.batteryOptimizationIgnored
+                  ? 'Exempt from Doze / background killer'
+                  : 'Recommended: tap so OS never pauses reminders'}
+                value={alarmHealth.batteryOptimizationIgnored ? 'OK' : 'Fix'}
+                color={alarmHealth.batteryOptimizationIgnored ? theme.success : theme.warning}
+                onPress={() => requestIgnoreBatteryOptimizations()}
+              />
+              {alarmHealth.sdkInt >= 34 && (
+                <SettingRow
+                  theme={theme}
+                  icon="phone-portrait-outline"
+                  label="Lock Screen Full-Screen Alarm"
+                  subtitle={alarmHealth.fullScreenIntentAllowed
+                    ? 'Enabled — alarm screen wakes locked phone'
+                    : 'Tap to allow full-screen alarm over lock screen'}
+                  value={alarmHealth.fullScreenIntentAllowed ? 'Enabled' : 'Allow'}
+                  color={alarmHealth.fullScreenIntentAllowed ? theme.success : theme.warning}
+                  onPress={() => openFullScreenIntentSettings()}
+                />
+              )}
+            </>
+          )}
+          <SettingRow
+            theme={theme}
+            icon="volume-high-outline"
+            label="Test 10s Lock-Screen Alarm"
+            subtitle="Rings in 10s even after you close the app & lock phone"
+            value="Run Test"
+            color={theme.warning}
+            onPress={handleTestAlarm}
+          />
         </View>
 
         {/* ── Appearance ──────────────────────────────────────────── */}

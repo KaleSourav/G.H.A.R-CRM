@@ -11,6 +11,15 @@ import { TASK_TYPES } from '../utils/constants';
 import { useTheme } from '../context/ThemeContext';
 import AppHeader from '../components/AppHeader';
 
+function getLocalYMD(daysOffset = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + daysOffset);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 function parseCustomDateTime(dateStr, timeStr) {
   try {
     let year, month, day;
@@ -63,11 +72,7 @@ export default function TaskCreateScreen({ navigation, route }) {
   const [type, setType] = useState('call');
   const [description, setDescription] = useState('');
   const [dueDateOption, setDueDateOption] = useState('tomorrow');
-  const [manualDueDate, setManualDueDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().slice(0, 10);
-  });
+  const [manualDueDate, setManualDueDate] = useState(() => getLocalYMD(1));
   const [manualDueTime, setManualDueTime] = useState('11:00 AM');
 
   // Client Selection State (Request 12)
@@ -398,31 +403,10 @@ export default function TaskCreateScreen({ navigation, route }) {
               {/* Quick Date Chips */}
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                 {[
-                  { label: 'Today', date: new Date().toISOString().slice(0, 10) },
-                  {
-                    label: 'Tomorrow',
-                    date: (() => {
-                      const d = new Date();
-                      d.setDate(d.getDate() + 1);
-                      return d.toISOString().slice(0, 10);
-                    })(),
-                  },
-                  {
-                    label: 'In 2 Days',
-                    date: (() => {
-                      const d = new Date();
-                      d.setDate(d.getDate() + 2);
-                      return d.toISOString().slice(0, 10);
-                    })(),
-                  },
-                  {
-                    label: 'In 1 Week',
-                    date: (() => {
-                      const d = new Date();
-                      d.setDate(d.getDate() + 7);
-                      return d.toISOString().slice(0, 10);
-                    })(),
-                  },
+                  { label: 'Today', date: getLocalYMD(0) },
+                  { label: 'Tomorrow', date: getLocalYMD(1) },
+                  { label: 'In 2 Days', date: getLocalYMD(2) },
+                  { label: 'In 1 Week', date: getLocalYMD(7) },
                 ].map(c => (
                   <TouchableOpacity
                     key={c.label}

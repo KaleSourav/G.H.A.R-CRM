@@ -6,7 +6,11 @@ import {
 import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { tasksAPI, useAutoRefresh } from '../services/api';
-import { scheduleSnoozeAlarm, cancelFollowUpAlarm } from '../services/notificationService';
+import {
+  scheduleSnoozeAlarm,
+  cancelFollowUpAlarm,
+  syncUpcomingAlarmsFromLeadsAndTasks,
+} from '../services/notificationService';
 import { Radius, Typography, Shadow } from '../theme/tokens';
 import { useTheme } from '../context/ThemeContext';
 import { TASK_TYPES } from '../utils/constants';
@@ -32,6 +36,7 @@ export default function TasksScreen({ navigation }) {
         completed: t.completed !== undefined ? t.completed : t.status === 'completed',
       }));
       setTasks(normalized);
+      syncUpcomingAlarmsFromLeadsAndTasks([], normalized).catch(() => {});
     } catch (err) {
       console.error('[TasksScreen] load error:', err.message);
     } finally {
@@ -129,7 +134,7 @@ export default function TasksScreen({ navigation }) {
 
   // Filter computations
   const now = new Date();
-  const todayStr = now.toISOString().slice(0, 10);
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
   const overdueTasks = tasks.filter(t => !t.completed && t.due_date && new Date(t.due_date) < now);
   const todayTasks = tasks.filter(t => !t.completed && t.due_date && t.due_date.slice(0, 10) === todayStr);
